@@ -1,28 +1,30 @@
-# PrismCat
+# PrismTiger
 
 [English](./README.md) | [简体中文](./README_CN.md)
 
-![GitHub Release](https://img.shields.io/github/v/release/paopaoandlingyia/PrismCat) ![License](https://img.shields.io/github/license/paopaoandlingyia/PrismCat) ![Docker Image](https://img.shields.io/badge/image-ghcr.io%2Fpaopaoandlingyia%2Fprismcat-blue)
+![License](https://img.shields.io/github/license/ProkillerJ/PrismTiger)
 
-> **你永远不知道 SDK 在你的 Prompt 里偷偷塞了多少东西 —— 直到你用了 PrismCat。**
+> **你永远不知道 SDK 在你的 Prompt 里偷偷塞了多少东西 —— 直到你用了 PrismTiger。**
 
-PrismCat 是一个**自托管的 LLM API 透明代理与调试控制台**。
-只需改一行 `base_url`，即可完整记录你的应用与 OpenAI / Claude / Gemini / Ollama 等任意 LLM API 之间的所有通信 —— 包括流式响应 (SSE)。
+PrismTiger 是一个**自托管的 LLM API 透明代理与调试控制台**，基于 [paopaoandlingyia/PrismCat](https://github.com/paopaoandlingyia/PrismCat) 二次开发，新增了移植自 [yetone/magpie](https://github.com/yetone/magpie) 的**纯 Go 正则隐私脱敏中间件（默认关闭、按需启用）**。
+
+只需改一行 `base_url`，即可完整记录你的应用与 OpenAI / Claude / Gemini / Ollama 等任意 LLM API 之间的所有通信 —— 包括流式响应 (SSE)，并支持在请求发往上游及落盘前自动脱敏密钥与个人敏感信息、响应返回时实时还原。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logs-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="assets/logs-light.png">
-  <img alt="PrismCat 日志控制台：所有上游的每一条请求，含状态码、token 用量和延迟" src="assets/logs-light.png">
+  <img alt="PrismTiger 日志控制台：所有上游的每一条请求，含状态码、token 用量和延迟" src="assets/logs-light.png">
 </picture>
 
 ## 这些场景你熟悉吗？
 
-| | PrismCat |
+| | PrismTiger |
 |---|---|
 | "为什么 Token 消耗这么大？我的 Prompt 明明很短啊" | 看到 SDK / 框架偷偷注入的 system prompt 和 few-shot 示例 |
 | "Agent 跑着跑着就失控了，不知道它中间干了什么" | 每次调用都已经记下来了，几天后照样能回溯完整行为链路 |
 | "流式输出有时候会卡住或截断" | 完整记录每一个 SSE chunk，分得清是模型、网关还是客户端的问题 |
 | "Function Calling 返回的 JSON 总是格式错误" | 抓到模型返回的原始文本，在 Playground 里改 Prompt 重发 |
+| "不想把 API Key、邮箱、手机号发给上游模型或明文存进日志" | 开启内置隐私脱敏中间件（`PRISMCAT_REDACT_ENABLED=true`），出站自动打码、响应流式实时回填 |
 | "多人共用一个 API Key，谁的请求出了问题？" | 用 `X-PrismCat-Tag` 给请求打标签，按用户或项目筛选 |
 | "我用 Ollama 跑本地模型，想看看实际通信" | 加一个上游指向 `http://localhost:11434` —— 它就是个通用 HTTP 代理 |
 
@@ -30,18 +32,26 @@ PrismCat 是一个**自托管的 LLM API 透明代理与调试控制台**。
 
 ## 30 秒上手
 
-### 1. 启动
+### 1. 构建与启动
 
-前往 [Releases](https://github.com/paopaoandlingyia/PrismCat/releases) 下载对应系统的压缩包。
+从源码构建 PrismTiger（需 Go 1.25.7+，构建前端静态资源需 Node.js）：
 
-| 平台 | 启动方式 |
-|------|---------|
-| **Windows** | 双击 `prismcat.exe`，自动隐藏至系统托盘 |
-| **macOS** | 解压 `prismcat-*-macos-universal.zip`，把 `PrismCat.app` 拖进「应用程序」后打开，常驻顶部菜单栏 |
-| **Linux / macOS 命令行** | 终端执行 `./prismcat` |
-| **Docker** | 参见 [Docker 部署](#docker-部署) |
+```bash
+git clone https://github.com/ProkillerJ/PrismTiger.git
+cd PrismTiger
 
-> **macOS 首次打开**：应用暂未经过 Apple 公证，第一次需要在「应用程序」里右键 `PrismCat.app` →「打开」，或在终端执行 `xattr -dr com.apple.quarantine /Applications/PrismCat.app`。数据保存在 `~/Library/Application Support/PrismCat`。
+# 构建并嵌入前端资源
+npm --prefix web ci && npm --prefix web run build
+cp -r web/dist/* internal/server/ui/
+
+# 编译并启动
+go build -o prismcat ./cmd/prismcat
+./prismcat
+```
+
+也可以直接通过 Docker 构建并运行，参见 [Docker 部署](#docker-部署)。（如需上游原版预编译二进制文件（不含隐私脱敏中间件），请前往 [PrismCat Releases](https://github.com/paopaoandlingyia/PrismCat/releases)。）
+
+> **兼容性说明**：PrismTiger 保持与上游 PrismCat 一致的命令行参数、`PRISMCAT_*` 环境变量、`X-PrismCat-Tag` 请求头以及 `data/config.yaml` 配置格式。
 
 打开浏览器访问 **`http://localhost:8711`** 进入控制面板。
 
@@ -53,7 +63,7 @@ PrismCat 是一个**自托管的 LLM API 透明代理与调试控制台**。
 |------|---------|
 | `openai` | `https://api.openai.com` |
 
-PrismCat 会自动生成一个代理地址：**`http://openai.localhost:8711`**
+PrismTiger 会自动生成一个代理地址：**`http://openai.localhost:8711`**
 
 ### 3. 改一行代码，开始抓包
 
@@ -78,19 +88,19 @@ response = client.chat.completions.create(
 
 ## 它是怎么工作的？
 
-PrismCat 使用**子域名路由**实现透明代理。当你在 Settings 里添加一个名为 `openai` 的上游后：
+PrismTiger 使用**子域名路由**实现透明代理。当你在 Settings 里添加一个名为 `openai` 的上游后：
 
 ```
-你的应用                     PrismCat                      OpenAI
+你的应用                     PrismTiger                    OpenAI
    │                           │                             │
    │  openai.localhost:8711    │   api.openai.com            │
    │ ─────────────────────────>│ ────────────────────────────>│
-   │                           │          记录请求 ✓          │
+   │                           │   按需脱敏并记录请求 ✓        │
    │<─────────────────────────│<────────────────────────────│
-   │                           │          记录响应 ✓          │
+   │                           │   按需还原并记录响应 ✓        │
 ```
 
-**为什么用子域名？** 因为它是真正的"透明代理"——你的请求路径（如 `/v1/chat/completions`）完全不需要改动。无论你用哪种 SDK、哪种语言，只要它支持自定义 `base_url`，直接把域名指向 PrismCat 就行了。甚至可以串联多级代理（App → PrismCat → 中转站 → OpenAI），每一环都无感接入。
+**为什么用子域名？** 因为它是真正的"透明代理"——你的请求路径（如 `/v1/chat/completions`）完全不需要改动。无论你用哪种 SDK、哪种语言，只要它支持自定义 `base_url`，直接把域名指向 PrismTiger 就行了。甚至可以串联多级代理（App → PrismTiger → 中转站 → OpenAI），每一环都无感接入。
 
 > **💡 关于 `*.localhost`**：现代浏览器和大多数操作系统都会将 `*.localhost` 自动解析为 `127.0.0.1`，无需配置 hosts 文件。如果你的环境不支持，可以参考 [备选：路径路由模式](#备选路径路由模式) 或手动添加 hosts 条目。
 
@@ -123,7 +133,19 @@ PrismCat 使用**子域名路由**实现透明代理。当你在 Settings 里添
 ### 参数覆盖（需手动启用）
 无需改动业务代码即可改写外发请求——对 JSON Body 执行 set / remove / default / append / prepend，还可 set 或 remove 请求头。每条规则按 method / path / JSON 内容匹配命中，日志详情页可看到原始请求 vs. 最终请求的逐字段 diff。
 
-> **🔒 严格 opt-in，PrismCat 不会自作主张。** 默认就是透明转发——必须 (1) 手动打开总开关、(2) 定义规则、(3) 把规则绑定到具体上游，三步全做完请求才会被改写。任何一步没配置，请求都按字节原样透传。
+> **🔒 严格 opt-in，PrismTiger 不会自作主张。** 默认就是透明转发——必须 (1) 手动打开总开关、(2) 定义规则、(3) 把规则绑定到具体上游，三步全做完请求才会被改写。任何一步没配置，请求都按字节原样透传。
+
+### 隐私脱敏中间件（需手动启用）
+PrismTiger 内置基于纯 Go 正则引擎（移植自 [yetone/magpie](https://github.com/yetone/magpie)）的 HTTP 脱敏中间件，详细说明参见 [REDACT.md](REDACT.md)：
+
+- **出站脱敏（Mask）**：拦截外发 JSON 请求体，仅对 `string` 值中的密钥（API Key、Bearer Token、私钥等）、个人信息（邮箱、手机号、身份证/银行卡号等）及自定义敏感词替换为请求级占位符（`{{REDACTED_1}}`）
+- **入站回填（Unmask）**：上游返回普通 JSON 或 SSE 流式响应时，通过滑动窗口实时还原占位符，并对 JSON 字符串上下文自动转义
+- **不落盘明文**：脱敏在进入代理抓取与 SQLite 存储前执行，日志数据库与控制台仅保留脱敏后的占位符内容
+- **默认零开销**：默认关闭（`PRISMCAT_REDACT_ENABLED=false`），未启用时直接透传原代理 Handler；`Vault` 映射表严格绑定单次 HTTP 请求生命周期
+
+```bash
+PRISMCAT_REDACT_ENABLED=true ./prismcat
+```
 
 ### 隐私与安全
 - **纯本地部署**，数据存在本地 SQLite + 文件系统，不经过任何第三方服务器
@@ -145,10 +167,11 @@ PrismCat 使用**子域名路由**实现透明代理。当你在 Settings 里添
 
 ## 和其他工具有什么不同？
 
-| | PrismCat | mitmproxy | Langfuse / Helicone |
+| | PrismTiger | mitmproxy | Langfuse / Helicone |
 |---|---------|-----------|---------------------|
 | 部署方式 | 单二进制 / Docker | 本地安装 + 证书配置 | SaaS 或自建复杂后端 |
 | 针对 LLM 优化 | ✅ JSON 美化、Base64 折叠、SSE 合并 | ❌ 通用 HTTP 抓包 | ✅ 但偏向生产监控 |
+| 隐私脱敏回填 | ✅ 出站脱敏 + SSE 实时回填 | ❌ | ❌ |
 | 一键重放 | ✅ 内置 Playground | ❌ | 部分支持 |
 | 接入方式 | 改 `base_url` | 全局代理 / 证书 | 侵入 SDK 代码 |
 | 数据归属 | 完全本地 | 完全本地 | 依赖外部服务 |
@@ -161,13 +184,14 @@ PrismCat 使用**子域名路由**实现透明代理。当你在 Settings 里添
 
 ### Docker Compose
 
-创建 `docker-compose.yml`：
+在仓库根目录通过本地 `Dockerfile` 构建并启动（`docker-compose.yml`）：
 
 ```yaml
 services:
-  prismcat:
-    image: ghcr.io/paopaoandlingyia/prismcat:latest
-    container_name: prismcat
+  prismtiger:
+    build: .
+    image: prismtiger:latest
+    container_name: prismtiger
     ports:
       - "8711:8711"
     environment:
@@ -181,19 +205,22 @@ services:
       # 公网部署建议设置控制台密码；也可留空后首次访问 UI 时设置
       - PRISMCAT_UI_PASSWORD=your_strong_password
       - PRISMCAT_RETENTION_DAYS=30
+      # 可选：开启隐私脱敏中间件
+      # - PRISMCAT_REDACT_ENABLED=true
     volumes:
       - ./data:/app/data
     restart: always
 ```
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
 ### Docker Run
 
 ```bash
-docker run -d --name prismcat \
+docker build -t prismtiger:latest .
+docker run -d --name prismtiger \
   -p 8711:8711 \
   -e PRISMCAT_UI_HOSTS=localhost,127.0.0.1 \
   -e PRISMCAT_PROXY_DOMAINS=localhost \
@@ -201,7 +228,7 @@ docker run -d --name prismcat \
   -e PRISMCAT_RETENTION_DAYS=30 \
   -v ./data:/app/data \
   --restart always \
-  ghcr.io/paopaoandlingyia/prismcat:latest
+  prismtiger:latest
 ```
 
 ---
@@ -259,7 +286,7 @@ server {
 }
 ```
 
-然后在 PrismCat 的 `proxy_domains` 中添加 `prismcat.example.com`。控制台可通过 `prismcat.example.com` 访问，上游 `openai` 可通过 `openai.prismcat.example.com` 访问。
+然后在 PrismTiger 的 `proxy_domains` 中添加 `prismcat.example.com`。控制台可通过 `prismcat.example.com` 访问，上游 `openai` 可通过 `openai.prismcat.example.com` 访问。
 
 ---
 
@@ -341,7 +368,7 @@ upstreams:
           enabled: false
           rule_names: []
 
-`sse_keepalive.mode` 的 `after_headers` 仅在确认上游返回成功且未压缩的 `text/event-stream` 后注入 `: ping` 注释。`full` 还会根据 `Accept: text/event-stream`、`alt=sse` 或 JSON 顶层 `stream: true` 覆盖响应头前的等待；第一枚心跳发出后 HTTP 200 已提交，之后的上游 401、429 或 5xx 只能记录到 PrismCat 日志，下游表现为流中断。现有配置中明确写入的 `timeout` 不会随默认值变化而自动迁移。
+`sse_keepalive.mode` 的 `after_headers` 仅在确认上游返回成功且未压缩的 `text/event-stream` 后注入 `: ping` 注释。`full` 还会根据 `Accept: text/event-stream`、`alt=sse` 或 JSON 顶层 `stream: true` 覆盖响应头前的等待；第一枚心跳发出后 HTTP 200 已提交，之后的上游 401、429 或 5xx 只能记录到 PrismTiger 日志，下游表现为流中断。现有配置中明确写入的 `timeout` 不会随默认值变化而自动迁移。
 
 # 请求参数覆盖（默认关闭）
 # 支持的操作：JSON Body set / remove / default / append / prepend；Header set / remove
@@ -377,7 +404,7 @@ usage_extraction:
 <details>
 <summary><b>Q: Streaming 感觉卡住了？</b></summary>
 
-如果你在反向代理（如 Nginx）后面使用 PrismCat，务必确认：
+如果你在反向代理（如 Nginx）后面使用 PrismTiger，务必确认：
 - `proxy_buffering off;`
 - `proxy_http_version 1.1;`
 
@@ -387,7 +414,7 @@ Nginx 默认会缓冲整个响应再转发，这会导致流式输出看起来�
 <details>
 <summary><b>Q: 支持哪些 LLM 服务？</b></summary>
 
-PrismCat 是通用 HTTP 代理，与具体的 LLM 服务无关。只要是走 HTTP/HTTPS 的 API 都能用，包括但不限于：
+PrismTiger 是通用 HTTP 代理，与具体的 LLM 服务无关。只要是走 HTTP/HTTPS 的 API 都能用，包括但不限于：
 - OpenAI / Azure OpenAI
 - Anthropic Claude
 - Google Gemini
@@ -398,22 +425,17 @@ PrismCat 是通用 HTTP 代理，与具体的 LLM 服务无关。只要是走 HT
 <details>
 <summary><b>Q: 会影响请求速度吗？</b></summary>
 
-PrismCat 使用异步日志写入，代理本身的延迟通常在 1ms 以内。日志记录不会阻塞请求的转发和响应。
+PrismTiger 使用异步日志写入，代理本身的延迟通常在 1ms 以内。日志记录不会阻塞请求的转发和响应。（开启 `PRISMCAT_REDACT_ENABLED=true` 时，会在 `PRISMCAT_REDACT_MAX_BODY_BYTES` 限制内缓冲请求 JSON 体进行脱敏，流式响应则通过滑动窗口实时回填。）
 </details>
 
 ---
 
-## 社区
+## 上游致谢与社区
 
-- [LinuxDo 讨论帖](https://linux.do/t/topic/1623556/33)
-
----
-
-## 支持 PrismCat
-
-如果 PrismCat 帮你节省了调试 LLM 应用的时间，也欢迎请我喝杯咖啡：
-
-[在爱发电支持 PrismCat](https://afdian.com/a/etgpao)
+- 本项目基于 [paopaoandlingyia/PrismCat](https://github.com/paopaoandlingyia/PrismCat) 二次开发，核心代理能力由上游提供：
+  - [LinuxDo 讨论帖](https://linux.do/t/topic/1623556/33)
+  - [在爱发电支持上游作者 PrismCat](https://afdian.com/a/etgpao)
+- 隐私脱敏正则引擎（`internal/redact`）移植自 [yetone/magpie](https://github.com/yetone/magpie)（MIT License）。
 
 ---
 

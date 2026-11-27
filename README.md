@@ -1,28 +1,29 @@
-# PrismCat
+# PrismTiger
 
 [English](./README.md) | [简体中文](./README_CN.md)
 
-![GitHub Release](https://img.shields.io/github/v/release/paopaoandlingyia/PrismCat) ![License](https://img.shields.io/github/license/paopaoandlingyia/PrismCat) ![Docker Image](https://img.shields.io/badge/image-ghcr.io%2Fpaopaoandlingyia%2Fprismcat-blue)
+![License](https://img.shields.io/github/license/ProkillerJ/PrismTiger)
 
-> **You never know how much junk your SDK silently injects into your prompts — until you use PrismCat.**
+> **You never know how much junk your SDK silently injects into your prompts — until you use PrismTiger.**
 
-PrismCat is a **self-hosted, transparent proxy and debugging console for LLM APIs**.
-Change one line — your `base_url` — and instantly see every request and response between your app and OpenAI / Claude / Gemini / Ollama / any LLM API, including streaming (SSE).
+PrismTiger is a **self-hosted, transparent proxy and debugging console for LLM APIs**, forked from [paopaoandlingyia/PrismCat](https://github.com/paopaoandlingyia/PrismCat) and enhanced with an **opt-in, pure-Go regex privacy redaction middleware** ported from [yetone/magpie](https://github.com/yetone/magpie).
+Change one line — your `base_url` — and instantly see every request and response between your app and OpenAI / Claude / Gemini / Ollama / any LLM API, including streaming (SSE), while optionally masking secrets and PII before they reach upstream models or local logs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logs-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="assets/logs-light.png">
-  <img alt="PrismCat log console: every request across every upstream, with status, tokens and latency" src="assets/logs-light.png">
+  <img alt="PrismTiger log console: every request across every upstream, with status, tokens and latency" src="assets/logs-light.png">
 </picture>
 
 ## Sound familiar?
 
-| | PrismCat |
+| | PrismTiger |
 |---|---|
 | "Why is my token usage so high? My prompt is short!" | See the hidden system prompts and few-shot examples your SDK silently injects |
 | "My Agent went rogue and I have no idea what it did" | Every call is already recorded — review the full behavior chain days later |
 | "Streaming output freezes or gets truncated" | Every SSE chunk is captured — tell whether it's the model, the gateway, or your client |
 | "Function Calling keeps returning broken JSON" | Capture the raw output, tweak the prompt in the Playground, resend |
+| "I don't want API keys, emails, or phone numbers sent to upstream LLMs or saved in logs" | Enable the built-in redaction middleware (`PRISMCAT_REDACT_ENABLED=true`) to mask outbound JSON strings and unmask responses on the fly |
 | "Multiple people share one API key — whose request failed?" | Tag requests with `X-PrismCat-Tag` and filter by user or project |
 | "I run local models with Ollama and want to see the traffic" | Point an upstream at `http://localhost:11434` — it's a generic HTTP proxy |
 
@@ -30,18 +31,26 @@ Change one line — your `base_url` — and instantly see every request and resp
 
 ## Get Started in 30 Seconds
 
-### 1. Launch
+### 1. Build & Launch
 
-Grab the binary for your system from [Releases](https://github.com/paopaoandlingyia/PrismCat/releases).
+Build PrismTiger from source (Go 1.25.7+ and Node.js for the web UI):
 
-| Platform | How to Start |
-|----------|-------------|
-| **Windows** | Run `prismcat.exe` — it lives in your system tray |
-| **macOS** | Unzip `prismcat-*-macos-universal.zip`, drag `PrismCat.app` into Applications and open it — it lives in the menu bar |
-| **Linux / macOS CLI** | Run `./prismcat` |
-| **Docker** | See [Docker Deployment](#docker-deployment) |
+```bash
+git clone https://github.com/ProkillerJ/PrismTiger.git
+cd PrismTiger
 
-> **First launch on macOS**: the app is not notarized yet, so the first time right-click `PrismCat.app` in Applications → **Open**, or run `xattr -dr com.apple.quarantine /Applications/PrismCat.app`. Data is stored in `~/Library/Application Support/PrismCat`.
+# Build frontend assets embedded into the binary
+npm --prefix web ci && npm --prefix web run build
+cp -r web/dist/* internal/server/ui/
+
+# Build and run
+go build -o prismcat ./cmd/prismcat
+./prismcat
+```
+
+Or build and run with Docker — see [Docker Deployment](#docker-deployment). (For prebuilt upstream binaries without the PrismTiger redaction middleware, see [PrismCat Releases](https://github.com/paopaoandlingyia/PrismCat/releases).)
+
+> **Compatibility note**: PrismTiger preserves PrismCat's CLI flags, `PRISMCAT_*` environment variables, `X-PrismCat-Tag` header, and `data/config.yaml` format.
 
 Open **`http://localhost:8711`** in your browser.
 
@@ -53,7 +62,7 @@ In the Settings page, add an upstream. For example:
 |------|--------|
 | `openai` | `https://api.openai.com` |
 
-PrismCat gives you a proxy address: **`http://openai.localhost:8711`**
+PrismTiger gives you a proxy address: **`http://openai.localhost:8711`**
 
 ### 3. Change One Line, Start Capturing
 
@@ -78,19 +87,19 @@ Go back to the dashboard. Your full request and response are already there. That
 
 ## How It Works
 
-PrismCat uses **subdomain routing** for truly transparent proxying. When you add an upstream named `openai`:
+PrismTiger uses **subdomain routing** for truly transparent proxying. When you add an upstream named `openai`:
 
 ```
-Your App                     PrismCat                      OpenAI
+Your App                     PrismTiger                    OpenAI
    │                           │                             │
    │  openai.localhost:8711    │   api.openai.com            │
    │ ─────────────────────────>│ ────────────────────────────>│
-   │                           │       logs request ✓         │
+   │                           │   redact (optional) & log ✓ │
    │<─────────────────────────│<────────────────────────────│
-   │                           │       logs response ✓        │
+   │                           │   unmask (optional) & log ✓ │
 ```
 
-**Why subdomains?** Because they make the proxy truly transparent — your request paths (like `/v1/chat/completions`) stay exactly the same. No path rewriting, no SDK quirks. Any language, any SDK, any LLM — as long as it lets you set a `base_url`, it just works. You can even chain proxies (App → PrismCat → relay → OpenAI) with zero friction.
+**Why subdomains?** Because they make the proxy truly transparent — your request paths (like `/v1/chat/completions`) stay exactly the same. No path rewriting, no SDK quirks. Any language, any SDK, any LLM — as long as it lets you set a `base_url`, it just works. You can even chain proxies (App → PrismTiger → relay → OpenAI) with zero friction.
 
 > **💡 About `*.localhost`**: Modern browsers and most operating systems automatically resolve `*.localhost` to `127.0.0.1` — no hosts file editing required. If your environment doesn't support this, see [Path Routing Mode](#fallback-path-routing-mode) or add a hosts entry manually.
 
@@ -123,7 +132,19 @@ One stable proxy endpoint, several complete targets behind it — switch between
 ### Request Override (Opt-In)
 Rewrite outbound requests without touching your code — set, remove, or conditionally default JSON body fields, append/prepend to arrays, and set or strip HTTP headers. Each rule is matched by method / path / JSON content; the log detail page shows a side-by-side diff of the original vs. final request.
 
-> **🔒 Strictly opt-in.** PrismCat is a transparent proxy by default and **never** touches your requests unless you (1) flip the master switch, (2) define rules, and (3) bind them to specific upstreams. Skip any of those steps and every byte is forwarded untouched.
+> **🔒 Strictly opt-in.** PrismTiger is a transparent proxy by default and **never** touches your requests unless you (1) flip the master switch, (2) define rules, and (3) bind them to specific upstreams. Skip any of those steps and every byte is forwarded untouched.
+
+### Privacy Redaction Middleware (Opt-In)
+PrismTiger includes a pure-Go regex HTTP redaction middleware (ported from [yetone/magpie](https://github.com/yetone/magpie)); see [REDACT.md](REDACT.md) for all environment variables:
+
+- **Outbound masking**: Inspects outgoing JSON request bodies and replaces secrets (API keys, Bearer tokens, private keys, etc.), PII (emails, phone numbers, ID/card numbers, etc.), and custom sensitive words inside `string` values with per-request placeholders (`{{REDACTED_1}}`)
+- **Inbound unmasking**: Restores placeholders in real time for both standard JSON and SSE streaming responses via a sliding window with proper JSON string escaping
+- **No plaintext logs**: Redaction runs before proxy capture and SQLite persistence, so logs and the dashboard store placeholders only
+- **Zero overhead when off**: Disabled by default (`PRISMCAT_REDACT_ENABLED=false`), bypassing straight to the proxy handler; the placeholder `Vault` is strictly scoped to a single HTTP request
+
+```bash
+PRISMCAT_REDACT_ENABLED=true ./prismcat
+```
 
 ### Privacy & Security
 - **Fully local** — data stays in local SQLite + filesystem, no third-party servers
@@ -143,12 +164,13 @@ Built to run as a silent, 24/7 black box — you never have to "remember to star
 
 ---
 
-## PrismCat vs. Alternatives
+## PrismTiger vs. Alternatives
 
-| | PrismCat | mitmproxy | Langfuse / Helicone |
+| | PrismTiger | mitmproxy | Langfuse / Helicone |
 |---|---------|-----------|---------------------|
 | Deployment | Single binary / Docker | Local install + certs | SaaS or complex self-host |
 | LLM-Optimized | ✅ JSON formatting, Base64 folding, SSE merge | ❌ Generic HTTP inspector | ✅ But geared toward production monitoring |
+| Privacy Redaction | ✅ Outbound mask + live SSE unmask | ❌ | ❌ |
 | One-Click Replay | ✅ Built-in Playground | ❌ | Partial |
 | Integration | Change `base_url` | System-wide proxy / certs | Instrument SDK code |
 | Data Ownership | Fully local | Fully local | Third-party dependent |
@@ -161,13 +183,14 @@ Built to run as a silent, 24/7 black box — you never have to "remember to star
 
 ### Docker Compose
 
-Create a `docker-compose.yml`:
+Build and start from the repository root using the included `Dockerfile` (`docker-compose.yml`):
 
 ```yaml
 services:
-  prismcat:
-    image: ghcr.io/paopaoandlingyia/prismcat:latest
-    container_name: prismcat
+  prismtiger:
+    build: .
+    image: prismtiger:latest
+    container_name: prismtiger
     ports:
       - "8711:8711"
     environment:
@@ -181,19 +204,22 @@ services:
       # Recommended for public-facing deployments; leave empty to set it on first UI access
       - PRISMCAT_UI_PASSWORD=your_strong_password
       - PRISMCAT_RETENTION_DAYS=30
+      # Optional: enable the privacy redaction middleware
+      # - PRISMCAT_REDACT_ENABLED=true
     volumes:
       - ./data:/app/data
     restart: always
 ```
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
 ### Docker Run
 
 ```bash
-docker run -d --name prismcat \
+docker build -t prismtiger:latest .
+docker run -d --name prismtiger \
   -p 8711:8711 \
   -e PRISMCAT_UI_HOSTS=localhost,127.0.0.1 \
   -e PRISMCAT_PROXY_DOMAINS=localhost \
@@ -201,7 +227,7 @@ docker run -d --name prismcat \
   -e PRISMCAT_RETENTION_DAYS=30 \
   -v ./data:/app/data \
   --restart always \
-  ghcr.io/paopaoandlingyia/prismcat:latest
+  prismtiger:latest
 ```
 
 ---
@@ -259,7 +285,7 @@ server {
 }
 ```
 
-Then add `prismcat.example.com` to PrismCat's `proxy_domains`. The dashboard is available at `prismcat.example.com`, and your upstream `openai` is available at `openai.prismcat.example.com`.
+Then add `prismcat.example.com` to PrismTiger's `proxy_domains`. The dashboard is available at `prismcat.example.com`, and your upstream `openai` is available at `openai.prismcat.example.com`.
 
 ---
 
@@ -305,7 +331,7 @@ upstreams:
     response_body_idle_timeout: 15 # Advanced: maximum silence after the body starts; resets whenever data arrives
     sse_keepalive: # Optional; off by default, and heartbeats never extend the total timeout
       mode: off # off, after_headers, or full (including the response-header wait)
-      interval: 15 # Upstream silence before PrismCat sends a downstream SSE comment
+      interval: 15 # Upstream silence before PrismTiger sends a downstream SSE comment
     outbound_proxy: "env"          # env, direct, or a proxy URL such as http://127.0.0.1:7890
     logging_path_filter:            # all, allowlist, or denylist; Ant and RE2 regex rules can be mixed
       mode: allowlist
@@ -341,7 +367,7 @@ upstreams:
           enabled: false
           rule_names: []
 
-`after_headers` injects `: ping` comments only after a successful, uncompressed `text/event-stream` response is confirmed. `full` also covers the response-header wait when PrismCat recognizes `Accept: text/event-stream`, `alt=sse`, or a top-level JSON `stream: true`. Once the first early heartbeat commits HTTP 200, a later upstream 401, 429, or 5xx can only be recorded in PrismCat logs and the downstream observes a terminated stream. Explicit `timeout` values in existing configurations are not migrated when the default changes.
+`after_headers` injects `: ping` comments only after a successful, uncompressed `text/event-stream` response is confirmed. `full` also covers the response-header wait when PrismTiger recognizes `Accept: text/event-stream`, `alt=sse`, or a top-level JSON `stream: true`. Once the first early heartbeat commits HTTP 200, a later upstream 401, 429, or 5xx can only be recorded in PrismTiger logs and the downstream observes a terminated stream. Explicit `timeout` values in existing configurations are not migrated when the default changes.
 
 # Request override (opt-in, off by default)
 # Supports ops: set, remove, default, append, prepend for JSON body; set, remove for headers.
@@ -387,7 +413,7 @@ Nginx buffers entire responses by default, making streaming look like it's hangi
 <details>
 <summary><b>Q: Which LLM services are supported?</b></summary>
 
-PrismCat is a generic HTTP proxy — it's not tied to any specific LLM provider. Any HTTP/HTTPS API works, including:
+PrismTiger is a generic HTTP proxy — it's not tied to any specific LLM provider. Any HTTP/HTTPS API works, including:
 - OpenAI / Azure OpenAI
 - Anthropic Claude
 - Google Gemini
@@ -398,16 +424,15 @@ PrismCat is a generic HTTP proxy — it's not tied to any specific LLM provider.
 <details>
 <summary><b>Q: Does it add latency?</b></summary>
 
-PrismCat uses asynchronous log writing. The proxy overhead is typically under 1ms. Logging never blocks request forwarding.
+PrismTiger uses asynchronous log writing. The proxy overhead is typically under 1ms. Logging never blocks request forwarding. (When `PRISMCAT_REDACT_ENABLED=true`, JSON request bodies are buffered up to `PRISMCAT_REDACT_MAX_BODY_BYTES` for regex masking, while streaming responses are unmasked on the fly.)
 </details>
 
 ---
 
-## Support PrismCat
+## Upstream & Attribution
 
-If PrismCat helps you debug LLM apps or saves you time, you can support the project here:
-
-[Support PrismCat on Afdian](https://afdian.com/a/etgpao)
+- Forked from [paopaoandlingyia/PrismCat](https://github.com/paopaoandlingyia/PrismCat) — if the core proxy helps you debug LLM apps, you can support the upstream project on [Afdian](https://afdian.com/a/etgpao).
+- Redaction engine (`internal/redact`) ported from [yetone/magpie](https://github.com/yetone/magpie) (MIT License).
 
 ---
 

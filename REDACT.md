@@ -1,10 +1,10 @@
-# PrismCat 隐私脱敏中间件配置说明
+# PrismTiger 隐私脱敏中间件配置说明
 
-PrismCat 内置了基于纯 Go 正则引擎（移植自 [yetone/magpie](https://github.com/yetone/magpie)，MIT License）的低侵入 HTTP 脱敏中间件：
+PrismTiger 内置了基于纯 Go 正则引擎（移植自 [yetone/magpie](https://github.com/yetone/magpie)，MIT License）的低侵入 HTTP 脱敏中间件：
 
 - **出站请求脱敏（Mask）**：拦截转发至上游的 JSON 请求，递归遍历并仅对 `string` 类型值中的敏感信息（API Key、Bearer Token、私钥、邮箱、手机号、证件号等）替换为请求级占位符（如 `{{REDACTED_1}}`）。
 - **入站响应回填（Unmask）**：上游返回普通 JSON 或 SSE 流式响应时，通过滑动窗口实时将占位符精准还原为原值并做 JSON 转义处理。
-- **不落盘明文**：脱敏在进入 `PrismCat` 代理抓取与 SQLite 落盘前执行，日志数据库与实时面板仅保存脱敏后的占位符内容。
+- **不落盘明文**：脱敏在进入 `PrismTiger` 代理抓取与 SQLite 落盘前执行，日志数据库与实时面板仅保存脱敏后的占位符内容。
 - **请求级隔离**：占位符映射表（`Vault`）严格绑定单次 HTTP 请求生命周期，无任何全局共享状态。
 
 ## 环境变量配置

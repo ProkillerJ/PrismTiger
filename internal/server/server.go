@@ -23,6 +23,7 @@ import (
 	"github.com/paopaoandlingyia/PrismCat/internal/config"
 	"github.com/paopaoandlingyia/PrismCat/internal/live"
 	"github.com/paopaoandlingyia/PrismCat/internal/proxy"
+	"github.com/paopaoandlingyia/PrismCat/internal/redactmw"
 	"github.com/paopaoandlingyia/PrismCat/internal/storage"
 	"github.com/paopaoandlingyia/PrismCat/internal/trace"
 )
@@ -251,6 +252,8 @@ func (s *Server) Start() error {
 
 	var activeRequests atomic.Int64
 
+	proxyHandler := redactmw.Wrap(s.proxy)
+
 	// Create main handler with routing and auth
 	mainHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		activeRequests.Add(1)
@@ -270,7 +273,7 @@ func (s *Server) Start() error {
 		}
 
 		if s.cfg.IsUIHost(r.Host) && currentServerCfg.EnablePathRouting && config.IsPathRoutingRequest(r.URL.Path, currentServerCfg.PathRoutingPrefix) {
-			s.proxy.ServeHTTP(w, r)
+			proxyHandler.ServeHTTP(w, r)
 			return
 		}
 
@@ -286,7 +289,7 @@ func (s *Server) Start() error {
 			}
 			mux.ServeHTTP(w, r)
 		} else {
-			s.proxy.ServeHTTP(w, r)
+			proxyHandler.ServeHTTP(w, r)
 		}
 	})
 

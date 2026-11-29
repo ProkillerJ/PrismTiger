@@ -138,9 +138,10 @@ PrismTiger 使用**子域名路由**实现透明代理。当你在 Settings 里�
 ### 隐私脱敏中间件（需手动启用）
 PrismTiger 内置基于纯 Go 正则引擎（移植自 [yetone/magpie](https://github.com/yetone/magpie)）的 HTTP 脱敏中间件，详细说明参见 [REDACT.md](REDACT.md)：
 
-- **出站脱敏（Mask）**：拦截外发 JSON 请求体，仅对 `string` 值中的密钥（API Key、Bearer Token、私钥等）、个人信息（邮箱、手机号、身份证/银行卡号等）及自定义敏感词替换为请求级占位符（`{{REDACTED_1}}`）
+- **出站脱敏（Mask）**：拦截外发 JSON、`text/*` 及 `gzip` 压缩请求，对字符串值及 JSON 键中的密钥（API Key、Bearer Token、私钥等）、个人信息（邮箱、手机号、身份证/银行卡号等）及自定义敏感词替换为带随机 nonce 的请求级占位符（`{{REDACTED_<nonce>_1}}`）
 - **入站回填（Unmask）**：上游返回普通 JSON 或 SSE 流式响应时，通过滑动窗口实时还原占位符，并对 JSON 字符串上下文自动转义
-- **不落盘明文**：脱敏在进入代理抓取与 SQLite 存储前执行，日志数据库与控制台仅保留脱敏后的占位符内容
+- **默认 Fail-Closed**：启用后默认开启强阻断模式（`PRISMCAT_REDACT_FAIL_MODE=closed`），超限请求（`413`）、畸形 JSON（`400`）、不支持的编码/类型（`415`）及 WebSocket 升级（`403`）直接拒绝转发，杜绝明文绕过透传（如需旧行为可显式设为 `open`）
+- **全链路不落盘明文**：脱敏在进入代理抓取与 SQLite 存储前执行，并同步覆盖敏感 URL Query 参数、响应头、`request_overrides` 日志及 Playground `/api/replay` 端点
 - **默认零开销**：默认关闭（`PRISMCAT_REDACT_ENABLED=false`），未启用时直接透传原代理 Handler；`Vault` 映射表严格绑定单次 HTTP 请求生命周期
 
 ```bash

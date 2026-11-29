@@ -9,6 +9,7 @@ import (
 const (
 	placeholderPrefix = "{{REDACTED_"
 	placeholderSuffix = "}}"
+	nonceHexLen       = 8
 	maxDigitCount     = 19 // max digits in uint64
 )
 
@@ -115,7 +116,7 @@ func (u *StreamUnmasker) Close() error {
 }
 
 // classifyPlaceholder checks whether rem starts with a complete or partial
-// "{{REDACTED_<digits>}}" placeholder.
+// "{{REDACTED_<8hex>_<digits>}}" or legacy "{{REDACTED_<digits>}}" placeholder.
 //   - matchLen > 0, partial == false: complete placeholder of length matchLen
 //   - matchLen == 0, partial == true: valid incomplete prefix reaching len(rem)
 //   - matchLen == 0, partial == false: definitely not a placeholder
@@ -132,18 +133,55 @@ func classifyPlaceholder(rem []byte) (matchLen int, partial bool) {
 	}
 
 	k := plen
-	digits := 0
-	for k < len(rem) && rem[k] >= '0' && rem[k] <= '9' {
-		k++
-		digits++
-		if digits > maxDigitCount {
+	allDigits := true
+	allHex := true
+	prefixCount := 0
+	for k < len(rem) {
+		b := rem[k]
+		isDigit := b >= '0' && b <= '9'
+		isHex := isDigit || (b >= 'a' && b <= 'f')
+		if !isHex {
+			break
+		}
+		if !isDigit {
+			allDigits = false
+		}
+		prefixCount++
+		if prefixCount > maxDigitCount {
 			return 0, false
 		}
+		if !allDigits && prefixCount > nonceHexLen {
+			return 0, false
+		}
+		k++
 	}
 	if k == len(rem) {
-		return 0, true
+		if (allHex && prefixCount <= nonceHexLen) || (allDigits && prefixCount <= maxDigitCount) {
+			return 0, true
+		}
+		return 0, false
 	}
-	if digits == 0 {
+
+	if rem[k] == '_' {
+		if !allHex || prefixCount != nonceHexLen {
+			return 0, false
+		}
+		k++
+		digits := 0
+		for k < len(rem) && rem[k] >= '0' && rem[k] <= '9' {
+			k++
+			digits++
+			if digits > maxDigitCount {
+				return 0, false
+			}
+		}
+		if k == len(rem) {
+			return 0, true
+		}
+		if digits == 0 {
+			return 0, false
+		}
+	} else if !allDigits || prefixCount == 0 {
 		return 0, false
 	}
 

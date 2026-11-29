@@ -23,6 +23,7 @@ import (
 	"github.com/paopaoandlingyia/PrismCat/internal/httpbody"
 	"github.com/paopaoandlingyia/PrismCat/internal/live"
 	"github.com/paopaoandlingyia/PrismCat/internal/outbound"
+	"github.com/paopaoandlingyia/PrismCat/internal/redactmw"
 	"github.com/paopaoandlingyia/PrismCat/internal/requestoverride"
 	"github.com/paopaoandlingyia/PrismCat/internal/storage"
 	"github.com/paopaoandlingyia/PrismCat/internal/trace"
@@ -132,11 +133,12 @@ func (r *responseBodyIdleTimeoutReader) Read(buf []byte) (int, error) {
 
 // Proxy handles host-based upstream routing and request/response logging.
 type Proxy struct {
-	cfg      *config.Config
-	repo     storage.Repository
-	live     *live.Registry
-	clients  *outbound.ClientCache
-	traceSeq *trace.Sequencer
+	cfg       *config.Config
+	repo      storage.Repository
+	live      *live.Registry
+	clients   *outbound.ClientCache
+	traceSeq  *trace.Sequencer
+	sanitizer *redactmw.Sanitizer
 }
 
 const copyBufferSize = 32 * 1024
@@ -151,11 +153,12 @@ var copyBufferPool = sync.Pool{
 // New creates a new proxy instance.
 func New(cfg *config.Config, repo storage.Repository, liveRegistry *live.Registry, traceSeq *trace.Sequencer) *Proxy {
 	return &Proxy{
-		cfg:      cfg,
-		repo:     repo,
-		live:     liveRegistry,
-		clients:  outbound.NewClientCache(100, 50),
-		traceSeq: traceSeq,
+		cfg:       cfg,
+		repo:      repo,
+		live:      liveRegistry,
+		clients:   outbound.NewClientCache(100, 50),
+		traceSeq:  traceSeq,
+		sanitizer: redactmw.NewSanitizerFromEnv(),
 	}
 }
 
@@ -217,8 +220,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		UpstreamTarget: upstream.TargetName,
 		Method:         r.Method,
 		Path:           requestURL.Path,
-		Query:          requestURL.RawQuery,
-		TargetURL:      upstreamURL.String(),
+		Query:          p.sanitizer.SanitizeQuery(requestURL.RawQuery),
+		TargetURL:      p.sanitizer.SanitizeURL(upstreamURL.String()),
 		Tag:            r.Header.Get("X-PrismCat-Tag"),
 		TraceID:        traceID,
 		TraceSeq:       traceSeq,
@@ -289,14 +292,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if applyErr != nil {
 			if errors.Is(applyErr, requestoverride.ErrUnsupportedContent) || errors.Is(applyErr, requestoverride.ErrUnsupportedEncoding) {
 				logEntry.RequestOverrideError = applyErr.Error()
-				logEntry.RequestBodyOriginalRaw = append([]byte(nil), rawBody...)
+				logEntry.RequestBodyOriginalRaw = append([]byte(nil), p.sanitizer.SanitizeBodyForLog(r.Header.Get("Content-Type"), rawBody)...)
 				requestBodySource = io.NopCloser(bytes.NewReader(rawBody))
 				contentLength = int64(len(rawBody))
 			} else {
 				logMu.Lock()
 				logEntry.Error = fmt.Sprintf("request override failed: %v", applyErr)
 				logEntry.RequestOverrideError = applyErr.Error()
-				logEntry.RequestBodyOriginalRaw = append([]byte(nil), rawBody...)
+				logEntry.RequestBodyOriginalRaw = append([]byte(nil), p.sanitizer.SanitizeBodyForLog(r.Header.Get("Content-Type"), rawBody)...)
 				if loggingEnabled {
 					p.finalizeAndSaveLog(logEntry, startTime, reqCapture, nil)
 					p.completeLive(logEntry)
@@ -309,8 +312,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(result.AppliedRuleNames) > 0 {
 			logEntry.RequestOverrideApplied = true
 			logEntry.RequestOverrideRules = append([]string(nil), result.AppliedRuleNames...)
-			logEntry.RequestBodyOriginalRaw = append([]byte(nil), rawBody...)
-			logEntry.RequestBodyFinalRaw = append([]byte(nil), result.Body...)
+			logEntry.RequestBodyOriginalRaw = append([]byte(nil), p.sanitizer.SanitizeBodyForLog(r.Header.Get("Content-Type"), rawBody)...)
+			logEntry.RequestBodyFinalRaw = append([]byte(nil), p.sanitizer.SanitizeBodyForLog(r.Header.Get("Content-Type"), result.Body)...)
 			requestBodySource = io.NopCloser(bytes.NewReader(result.Body))
 			contentLength = int64(len(result.Body))
 		} else {
@@ -444,7 +447,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if earlyResult.err != nil {
 		logMu.Lock()
 		logEntry.StatusCode = resp.StatusCode
-		logEntry.ResponseHeaders = p.headerToMap(resp.Header)
+		logEntry.ResponseHeaders = p.sanitizeResponseHeaders(resp.Header, loggingCfg.SensitiveHeaders)
 		logEntry.Error = fmt.Sprintf("downstream SSE keepalive failed: %v", earlyResult.err)
 		if loggingEnabled {
 			p.finalizeAndSaveLog(logEntry, startTime, reqCapture, nil)
@@ -465,7 +468,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		onUpgraded := func() {
 			logMu.Lock()
 			logEntry.StatusCode = resp.StatusCode
-			logEntry.ResponseHeaders = p.headerToMap(resp.Header)
+			logEntry.ResponseHeaders = p.sanitizeResponseHeaders(resp.Header, loggingCfg.SensitiveHeaders)
 			logEntry.Streaming = true
 			if loggingEnabled {
 				p.publishHeaders(logEntry)
@@ -480,7 +483,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if !hijacked {
 			logEntry.StatusCode = http.StatusBadGateway
-			logEntry.ResponseHeaders = p.headerToMap(resp.Header)
+			logEntry.ResponseHeaders = p.sanitizeResponseHeaders(resp.Header, loggingCfg.SensitiveHeaders)
 		}
 		if loggingEnabled {
 			p.finalizeAndSaveLog(logEntry, startTime, reqCapture, nil)
@@ -499,7 +502,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if earlyResult.committed && !sseKeepaliveEnabled {
 		logMu.Lock()
 		logEntry.StatusCode = resp.StatusCode
-		logEntry.ResponseHeaders = p.headerToMap(resp.Header)
+		logEntry.ResponseHeaders = p.sanitizeResponseHeaders(resp.Header, loggingCfg.SensitiveHeaders)
 		logEntry.Streaming = streaming
 		logEntry.Error = fmt.Sprintf(
 			"upstream returned status %d with content-type %q and content-encoding %q after early SSE keepalive committed",
@@ -523,7 +526,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			logMu.Lock()
 			logEntry.StatusCode = resp.StatusCode
-			logEntry.ResponseHeaders = p.headerToMap(resp.Header)
+			logEntry.ResponseHeaders = p.sanitizeResponseHeaders(resp.Header, loggingCfg.SensitiveHeaders)
 			logEntry.Streaming = streaming
 			if isResponseBodyFirstByteTimeout(err) {
 				logEntry.Error = err.Error()
@@ -542,7 +545,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	logMu.Lock()
 	logEntry.StatusCode = resp.StatusCode
-	logEntry.ResponseHeaders = p.headerToMap(resp.Header)
+	logEntry.ResponseHeaders = p.sanitizeResponseHeaders(resp.Header, loggingCfg.SensitiveHeaders)
 	logEntry.Streaming = streaming
 	if loggingEnabled {
 		p.publishHeaders(logEntry)
@@ -999,6 +1002,8 @@ func (p *Proxy) sanitizeHeaders(headers http.Header, sensitiveHeaders []string) 
 		for i, value := range vv {
 			if isSensitiveHeader(k, sensitiveHeaders) {
 				newValues[i] = maskSensitiveHeaderValue(value)
+			} else if p.sanitizer.Enabled() {
+				newValues[i] = p.sanitizer.SanitizeHeaderValue(k, value)
 			} else {
 				newValues[i] = value
 			}
@@ -1006,6 +1011,13 @@ func (p *Proxy) sanitizeHeaders(headers http.Header, sensitiveHeaders []string) 
 		result[k] = newValues
 	}
 	return result
+}
+
+func (p *Proxy) sanitizeResponseHeaders(headers http.Header, sensitiveHeaders []string) map[string][]string {
+	if !p.sanitizer.Enabled() {
+		return p.headerToMap(headers)
+	}
+	return p.sanitizeHeaders(headers, sensitiveHeaders)
 }
 
 func (p *Proxy) headerToMap(headers http.Header) map[string][]string {

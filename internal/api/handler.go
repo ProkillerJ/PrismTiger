@@ -17,6 +17,7 @@ import (
 	"github.com/paopaoandlingyia/PrismCat/internal/httpbody"
 	"github.com/paopaoandlingyia/PrismCat/internal/live"
 	"github.com/paopaoandlingyia/PrismCat/internal/outbound"
+	"github.com/paopaoandlingyia/PrismCat/internal/redactmw"
 	"github.com/paopaoandlingyia/PrismCat/internal/storage"
 	"github.com/paopaoandlingyia/PrismCat/internal/storageusage"
 	"github.com/paopaoandlingyia/PrismCat/internal/systemmetrics"
@@ -25,25 +26,27 @@ import (
 
 // Handler API 处理器
 type Handler struct {
-	cfg     *config.Config
-	repo    storage.Repository
-	blobs   storage.BlobStore
-	live    *live.Registry
-	clients *outbound.ClientCache
-	metrics *systemmetrics.Collector
-	updates *updatecheck.Checker
+	cfg       *config.Config
+	repo      storage.Repository
+	blobs     storage.BlobStore
+	live      *live.Registry
+	clients   *outbound.ClientCache
+	metrics   *systemmetrics.Collector
+	updates   *updatecheck.Checker
+	sanitizer *redactmw.Sanitizer
 }
 
 // New 创建 API 处理器
 func New(cfg *config.Config, repo storage.Repository, blobs storage.BlobStore, liveRegistry *live.Registry) *Handler {
 	return &Handler{
-		cfg:     cfg,
-		repo:    repo,
-		blobs:   blobs,
-		live:    liveRegistry,
-		clients: outbound.NewClientCache(50, 10),
-		metrics: systemmetrics.NewCollector(),
-		updates: updatecheck.NewChecker(),
+		cfg:       cfg,
+		repo:      repo,
+		blobs:     blobs,
+		live:      liveRegistry,
+		clients:   outbound.NewClientCache(50, 10),
+		metrics:   systemmetrics.NewCollector(),
+		updates:   updatecheck.NewChecker(),
+		sanitizer: redactmw.NewSanitizerFromEnv(),
 	}
 }
 
@@ -1117,9 +1120,23 @@ func (h *Handler) handleReplay(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeout)*time.Second)
 	defer cancel()
 
+	reqBody := req.Body
+	var vault *redactmw.Vault
+	var bodyMasked bool
+	if h.sanitizer.Enabled() {
+		maskedBody, v, masked, statusCode, errMsg := h.sanitizer.RedactReplay(req.Headers, req.Body)
+		if statusCode != 0 {
+			h.jsonError(w, errMsg, statusCode)
+			return
+		}
+		reqBody = maskedBody
+		vault = v
+		bodyMasked = masked
+	}
+
 	var body io.Reader
-	if req.Body != "" {
-		body = strings.NewReader(req.Body)
+	if reqBody != "" {
+		body = strings.NewReader(reqBody)
 	}
 
 	upstreamReq, err := http.NewRequestWithContext(ctx, req.Method, fullURL, body)
@@ -1130,6 +1147,9 @@ func (h *Handler) handleReplay(w http.ResponseWriter, r *http.Request) {
 
 	// Set headers.
 	for k, v := range req.Headers {
+		if bodyMasked && (strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Accept-Encoding")) {
+			continue
+		}
 		upstreamReq.Header.Set(k, v)
 	}
 	upstreamReq.Host = host
@@ -1148,6 +1168,13 @@ func (h *Handler) handleReplay(w http.ResponseWriter, r *http.Request) {
 	if int64(len(respBody)) > maxRespBody {
 		respBody = respBody[:maxRespBody]
 		truncated = true
+	}
+
+	if bodyMasked && vault != nil {
+		enc := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+		if enc == "" || strings.EqualFold(enc, "identity") {
+			respBody = h.sanitizer.UnmaskBytes(resp.Header.Get("Content-Type"), respBody, vault)
+		}
 	}
 
 	respHeaders := make(map[string][]string)

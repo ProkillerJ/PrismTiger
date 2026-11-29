@@ -106,6 +106,9 @@ func shouldEscapeJSONResponse(contentType string) bool {
 	mediaType = strings.ToLower(mediaType)
 	return mediaType == "application/json" ||
 		strings.HasSuffix(mediaType, "+json") ||
+		mediaType == "application/x-ndjson" ||
+		mediaType == "application/ndjson" ||
+		mediaType == "application/jsonl" ||
 		mediaType == "text/event-stream"
 }
 

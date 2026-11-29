@@ -2,6 +2,8 @@ package redactmw
 
 import (
 	"bytes"
+	"compress/gzip"
+	"errors"
 	"io"
 	"log"
 	"mime"
@@ -9,7 +11,17 @@ import (
 	"strings"
 )
 
-// Middleware masks sensitive string values in outbound JSON requests before
+var errUnsupportedContentType = errors.New("unsupported content type for redaction")
+
+type payloadKind int
+
+const (
+	payloadUnsupported payloadKind = iota
+	payloadJSON
+	payloadText
+)
+
+// Middleware masks sensitive string values in outbound JSON/text requests before
 // passing them to the next handler (e.g. PrismCat's proxy) and restores them
 // in-flight on the response path.
 type Middleware struct {
@@ -26,8 +38,8 @@ func Wrap(next http.Handler) http.Handler {
 	if !cfg.Enabled {
 		return next
 	}
-	log.Printf("🔒 PrismCat 隐私脱敏中间件已启用 (secrets=%v, personal=%v, max_body=%d)",
-		cfg.Secrets, cfg.Personal, cfg.MaxBodyBytes)
+	log.Printf("🔒 PrismTiger 隐私脱敏中间件已启用 (fail_mode=%s, secrets=%v, personal=%v, max_body=%d)",
+		cfg.FailMode, cfg.Secrets, cfg.Personal, cfg.MaxBodyBytes)
 	return New(cfg, next)
 }
 
@@ -46,16 +58,42 @@ func New(cfg Config, next http.Handler) http.Handler {
 }
 
 func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !shouldInspectRequest(r) {
+	if r == nil {
+		m.next.ServeHTTP(w, r)
+		return
+	}
+	if isWebSocketRequest(r.Header) {
+		if m.cfg.failClosed() {
+			http.Error(w, "redaction enabled: websocket upgrade blocked in closed fail-mode", http.StatusForbidden)
+			return
+		}
+		m.next.ServeHTTP(w, r)
+		return
+	}
+	if !hasInspectableBody(r) {
 		m.next.ServeHTTP(w, r)
 		return
 	}
 
 	origBody := r.Body
 	limit := m.cfg.MaxBodyBytes
-	rawBody, exceeded, err := readBodyBounded(origBody, limit)
+	enc := strings.TrimSpace(r.Header.Get("Content-Encoding"))
+	rawBody, plainBody, _, exceeded, unsupportedEnc, err := readAndDecodeBody(origBody, enc, limit)
+	if unsupportedEnc {
+		if m.cfg.failClosed() {
+			_ = origBody.Close()
+			http.Error(w, "redaction enabled: unsupported Content-Encoding", http.StatusUnsupportedMediaType)
+			return
+		}
+		m.next.ServeHTTP(w, r)
+		return
+	}
 	if err != nil {
-		// Fail-open: restore any bytes already read and let downstream handle it.
+		if m.cfg.failClosed() {
+			_ = origBody.Close()
+			http.Error(w, "redaction enabled: failed to read or decode request body", http.StatusBadRequest)
+			return
+		}
 		r.Body = &multiReadCloser{
 			Reader: io.MultiReader(bytes.NewReader(rawBody), origBody),
 			closer: origBody,
@@ -64,7 +102,11 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if exceeded {
-		// Body exceeded MaxBodyBytes: splice back losslessly and pass through.
+		if m.cfg.failClosed() {
+			_ = origBody.Close()
+			http.Error(w, "redaction enabled: request body exceeds max_body_bytes", http.StatusRequestEntityTooLarge)
+			return
+		}
 		r.Body = &multiReadCloser{
 			Reader: io.MultiReader(bytes.NewReader(rawBody), origBody),
 			closer: origBody,
@@ -74,21 +116,50 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = origBody.Close()
 
-	vault := NewVault()
-	maskedBody, count, maskErr := m.masker.MaskBody(rawBody, vault)
-	if maskErr != nil || count == 0 {
-		// Non-JSON body or no sensitive values matched: pass through untouched.
+	if len(bytes.TrimSpace(plainBody)) == 0 {
 		r.Body = io.NopCloser(bytes.NewReader(rawBody))
 		r.ContentLength = int64(len(rawBody))
 		m.next.ServeHTTP(w, r)
 		return
 	}
 
-	// Replace request body with masked JSON so both upstream and PrismCat's
+	kind := classifyContentType(r.Header.Get("Content-Type"))
+	if kind == payloadUnsupported {
+		if m.cfg.failClosed() {
+			http.Error(w, "redaction enabled: unsupported Content-Type for redaction", http.StatusUnsupportedMediaType)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(rawBody))
+		r.ContentLength = int64(len(rawBody))
+		m.next.ServeHTTP(w, r)
+		return
+	}
+
+	vault := NewVault()
+	maskedBody, count, maskErr := redactPayload(m.masker, kind, plainBody, vault)
+	if maskErr != nil {
+		if m.cfg.failClosed() {
+			http.Error(w, "redaction enabled: invalid JSON request body", http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(rawBody))
+		r.ContentLength = int64(len(rawBody))
+		m.next.ServeHTTP(w, r)
+		return
+	}
+	if count == 0 {
+		r.Body = io.NopCloser(bytes.NewReader(rawBody))
+		r.ContentLength = int64(len(rawBody))
+		m.next.ServeHTTP(w, r)
+		return
+	}
+
+	// Replace request body with masked content so both upstream and PrismTiger's
 	// SQLite/live logger only ever see redacted placeholders.
 	r.Body = io.NopCloser(bytes.NewReader(maskedBody))
 	r.ContentLength = int64(len(maskedBody))
 	r.Header.Del("Content-Length")
+	r.Header.Del("Content-Encoding")
 	// Force uncompressed plaintext upstream responses for reliable stream unmasking.
 	r.Header.Del("Accept-Encoding")
 
@@ -100,35 +171,73 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.next.ServeHTTP(rw, r)
 }
 
-func shouldInspectRequest(r *http.Request) bool {
+func hasInspectableBody(r *http.Request) bool {
 	if r == nil || r.Body == nil || r.Body == http.NoBody {
 		return false
 	}
 	switch r.Method {
 	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return true
 	default:
 		return false
 	}
-	if isWebSocketRequest(r.Header) {
-		return false
-	}
-	if enc := strings.TrimSpace(r.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
-		return false
-	}
-	return isJSONContentType(r.Header.Get("Content-Type"))
 }
 
-func isJSONContentType(ct string) bool {
-	if ct == "" {
-		return false
+func classifyContentType(ct string) payloadKind {
+	if strings.TrimSpace(ct) == "" {
+		return payloadUnsupported
 	}
 	mediaType, _, err := mime.ParseMediaType(ct)
 	if err != nil {
-		return false
+		return payloadUnsupported
 	}
 	mediaType = strings.ToLower(mediaType)
-	return mediaType == "application/json" ||
-		(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json"))
+	if mediaType == "application/json" ||
+		(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json")) {
+		return payloadJSON
+	}
+	if strings.HasPrefix(mediaType, "text/") {
+		return payloadText
+	}
+	return payloadUnsupported
+}
+
+func redactPayload(masker *JSONMasker, kind payloadKind, plainBody []byte, vault *Vault) ([]byte, int, error) {
+	if len(bytes.TrimSpace(plainBody)) == 0 {
+		return plainBody, 0, nil
+	}
+	switch kind {
+	case payloadJSON:
+		return masker.MaskBody(plainBody, vault)
+	case payloadText:
+		masked, count := masker.MaskText(string(plainBody), vault)
+		return []byte(masked), count, nil
+	default:
+		return nil, 0, errUnsupportedContentType
+	}
+}
+
+func readAndDecodeBody(body io.Reader, contentEncoding string, limit int64) (rawBody, plainBody []byte, wasGzip, exceeded, unsupportedEnc bool, err error) {
+	switch {
+	case contentEncoding == "" || strings.EqualFold(contentEncoding, "identity"):
+		rawBody, exceeded, err = readBodyBounded(body, limit)
+		plainBody = rawBody
+		return rawBody, plainBody, false, exceeded, false, err
+	case strings.EqualFold(contentEncoding, "gzip"):
+		rawBody, exceeded, err = readBodyBounded(body, limit)
+		if err != nil || exceeded || len(rawBody) == 0 {
+			return rawBody, nil, true, exceeded, false, err
+		}
+		gz, gzErr := gzip.NewReader(bytes.NewReader(rawBody))
+		if gzErr != nil {
+			return rawBody, nil, true, false, false, gzErr
+		}
+		defer gz.Close()
+		plainBody, exceeded, err = readBodyBounded(gz, limit)
+		return rawBody, plainBody, true, exceeded, false, err
+	default:
+		return nil, nil, false, false, true, nil
+	}
 }
 
 func isWebSocketRequest(h http.Header) bool {

@@ -12,11 +12,9 @@ import (
 // ErrInvalidJSON is returned when a request body is not valid JSON.
 var ErrInvalidJSON = errors.New("invalid json body")
 
+// defaultSkipKeys only skips opaque cryptographic signature string fields so
+// LLM provider signature verification is preserved without hiding nested objects.
 var defaultSkipKeys = map[string]bool{
-	"model":             true,
-	"role":              true,
-	"object":            true,
-	"finish_reason":     true,
 	"signature":         true,
 	"thought_signature": true,
 	"thoughtSignature":  true,
@@ -69,7 +67,7 @@ func (m *JSONMasker) MaskBody(body []byte, vault *Vault) ([]byte, int, error) {
 	}
 
 	switch root.(type) {
-	case map[string]any, []any:
+	case map[string]any, []any, string:
 	default:
 		return body, 0, nil
 	}
@@ -92,21 +90,43 @@ func (m *JSONMasker) MaskBody(body []byte, vault *Vault) ([]byte, int, error) {
 	return out, count, nil
 }
 
+// MaskText masks sensitive patterns in plain text using vault.
+func (m *JSONMasker) MaskText(text string, vault *Vault) (string, int) {
+	return redact.MaskWith(text, m.opts, vault.Put)
+}
+
 func (m *JSONMasker) walk(v any, vault *Vault) (any, int) {
 	switch val := v.(type) {
 	case string:
 		return redact.MaskWith(val, m.opts, vault.Put)
 	case map[string]any:
 		total := 0
+		type keyRename struct {
+			oldKey string
+			newKey string
+			elem   any
+		}
+		var renames []keyRename
 		for k, elem := range val {
-			if m.skipKeys[k] {
-				continue
+			_, isStr := elem.(string)
+			newElem := elem
+			if !(m.skipKeys[k] && isStr) {
+				var n int
+				newElem, n = m.walk(elem, vault)
+				if n > 0 {
+					val[k] = newElem
+					total += n
+				}
 			}
-			newElem, n := m.walk(elem, vault)
-			if n > 0 {
-				val[k] = newElem
-				total += n
+			newKey, kn := redact.MaskWith(k, m.opts, vault.Put)
+			if kn > 0 {
+				total += kn
+				renames = append(renames, keyRename{oldKey: k, newKey: newKey, elem: newElem})
 			}
+		}
+		for _, r := range renames {
+			delete(val, r.oldKey)
+			val[r.newKey] = r.elem
 		}
 		return val, total
 	case []any:

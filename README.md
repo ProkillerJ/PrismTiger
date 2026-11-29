@@ -137,9 +137,10 @@ Rewrite outbound requests without touching your code — set, remove, or conditi
 ### Privacy Redaction Middleware (Opt-In)
 PrismTiger includes a pure-Go regex HTTP redaction middleware (ported from [yetone/magpie](https://github.com/yetone/magpie)); see [REDACT.md](REDACT.md) for all environment variables:
 
-- **Outbound masking**: Inspects outgoing JSON request bodies and replaces secrets (API keys, Bearer tokens, private keys, etc.), PII (emails, phone numbers, ID/card numbers, etc.), and custom sensitive words inside `string` values with per-request placeholders (`{{REDACTED_1}}`)
+- **Outbound masking**: Inspects outgoing JSON, `text/*`, and `gzip`-compressed requests, replacing secrets (API keys, Bearer tokens, private keys, etc.), PII (emails, phone numbers, ID/card numbers, etc.), and custom sensitive words in both string values and JSON keys with per-request randomized placeholders (`{{REDACTED_<nonce>_1}}`)
 - **Inbound unmasking**: Restores placeholders in real time for both standard JSON and SSE streaming responses via a sliding window with proper JSON string escaping
-- **No plaintext logs**: Redaction runs before proxy capture and SQLite persistence, so logs and the dashboard store placeholders only
+- **Fail-closed by default**: When enabled (`PRISMCAT_REDACT_FAIL_MODE=closed`), oversized (`413`), malformed JSON (`400`), unsupported encoding/content-type (`415`), or WebSocket upgrade (`403`) requests are rejected rather than forwarded in plaintext (set `PRISMCAT_REDACT_FAIL_MODE=open` if passthrough is needed)
+- **No plaintext logs**: Redaction runs before proxy capture and SQLite persistence, also covering sensitive URL query parameters, response headers, `request_overrides` logs, and `/api/replay`
 - **Zero overhead when off**: Disabled by default (`PRISMCAT_REDACT_ENABLED=false`), bypassing straight to the proxy handler; the placeholder `Vault` is strictly scoped to a single HTTP request
 
 ```bash

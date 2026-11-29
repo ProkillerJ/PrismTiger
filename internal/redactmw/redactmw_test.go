@@ -2,12 +2,14 @@ package redactmw
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -184,8 +186,10 @@ func TestStreamUnmaskerPassthroughBraces(t *testing.T) {
 	}
 }
 
-func TestMiddlewareFailOpenAndFilters(t *testing.T) {
+func TestMiddlewareFailClosedAndFilters(t *testing.T) {
+	var upstreamCalls int
 	baseHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls++
 		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("X-Seen-Accept-Encoding", r.Header.Get("Accept-Encoding"))
 		w.Header().Set("Content-Type", "application/json")
@@ -198,59 +202,256 @@ func TestMiddlewareFailOpenAndFilters(t *testing.T) {
 		t.Fatalf("disabled middleware should return next directly")
 	}
 
-	cfg := DefaultConfig()
-	cfg.Enabled = true
-	cfg.MaxBodyBytes = 64
-	h := New(cfg, baseHandler)
+	// 2. Default FailModeClosed rejects oversized, malformed, and uninspectable requests
+	closedCfg := DefaultConfig()
+	closedCfg.Enabled = true
+	closedCfg.MaxBodyBytes = 64
+	closedHandler := New(closedCfg, baseHandler)
 
-	// 2. Invalid JSON fails open with original bytes preserved
-	t.Run("invalid-json", func(t *testing.T) {
+	assertBlocked := func(name string, req *http.Request, wantStatus int) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			before := upstreamCalls
+			rec := httptest.NewRecorder()
+			closedHandler.ServeHTTP(rec, req)
+			if rec.Code != wantStatus {
+				t.Fatalf("status=%d want=%d body=%s", rec.Code, wantStatus, rec.Body.String())
+			}
+			if upstreamCalls != before {
+				t.Fatalf("blocked request leaked to downstream handler")
+			}
+		})
+	}
+
+	reqInvalid := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{not valid json "sk-123"`))
+	reqInvalid.Header.Set("Content-Type", "application/json")
+	assertBlocked("closed-invalid-json", reqInvalid, http.StatusBadRequest)
+
+	reqOversized := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"msg":"`+strings.Repeat("a", 80)+` sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEF"}`))
+	reqOversized.Header.Set("Content-Type", "application/json")
+	assertBlocked("closed-exceeds-max-body", reqOversized, http.StatusRequestEntityTooLarge)
+
+	reqBrotli := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"email":"alice.chen@acme-corp.com"}`))
+	reqBrotli.Header.Set("Content-Type", "application/json")
+	reqBrotli.Header.Set("Content-Encoding", "br")
+	assertBlocked("closed-unsupported-encoding", reqBrotli, http.StatusUnsupportedMediaType)
+
+	reqForm := httptest.NewRequest(http.MethodPost, "/v1/upload", strings.NewReader("email=alice.chen@acme-corp.com"))
+	reqForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	assertBlocked("closed-unsupported-content-type", reqForm, http.StatusUnsupportedMediaType)
+
+	reqWS := httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	reqWS.Header.Set("Connection", "Upgrade")
+	reqWS.Header.Set("Upgrade", "websocket")
+	assertBlocked("closed-websocket", reqWS, http.StatusForbidden)
+
+	// Gzip decompression + masking + unmasking round-trip (larger limit)
+	t.Run("gzip-json-masked-and-unmasked", func(t *testing.T) {
+		gzCfg := DefaultConfig()
+		gzCfg.Enabled = true
+		var seenUpstream string
+		gzUpstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			seenUpstream = string(b)
+			if r.Header.Get("Content-Encoding") != "" {
+				t.Fatalf("expected Content-Encoding to be stripped, got %q", r.Header.Get("Content-Encoding"))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+		})
+		h := New(gzCfg, gzUpstream)
+
+		const key = "sk-proj-GzipSecretKeyAbCdEfGhIjKlMnOpQrStUvWxYz01234567"
+		var gzBuf bytes.Buffer
+		zw := gzip.NewWriter(&gzBuf)
+		_, _ = zw.Write([]byte(fmt.Sprintf(`{"prompt":"%s"}`, key)))
+		_ = zw.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", &gzBuf)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(seenUpstream, key) {
+			t.Fatalf("upstream received plaintext secret from gzip body: %s", seenUpstream)
+		}
+		if !strings.Contains(rec.Body.String(), key) {
+			t.Fatalf("response was not unmasked back to client: %s", rec.Body.String())
+		}
+	})
+
+	// Gzip bomb exceeding MaxBodyBytes must fail closed with 413
+	t.Run("closed-gzip-bomb-exceeds-limit", func(t *testing.T) {
+		var gzBuf bytes.Buffer
+		zw := gzip.NewWriter(&gzBuf)
+		_, _ = zw.Write([]byte(`{"msg":"` + strings.Repeat("A", 512) + `"}`))
+		_ = zw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", &gzBuf)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "gzip")
+		before := upstreamCalls
+		rec := httptest.NewRecorder()
+		closedHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge || upstreamCalls != before {
+			t.Fatalf("expected 413 without upstream call, got code=%d calls=%d", rec.Code, upstreamCalls-before)
+		}
+	})
+
+	// text/plain body is actively masked in closed mode
+	t.Run("text-plain-masked", func(t *testing.T) {
+		txtCfg := DefaultConfig()
+		txtCfg.Enabled = true
+		var seenUpstream string
+		txtUpstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			seenUpstream = string(b)
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write(b)
+		})
+		h := New(txtCfg, txtUpstream)
+		req := httptest.NewRequest(http.MethodPost, "/v1/text", strings.NewReader("email alice.chen@acme-corp.com"))
+		req.Header.Set("Content-Type", "text/plain")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d", rec.Code)
+		}
+		if strings.Contains(seenUpstream, "alice.chen@acme-corp.com") {
+			t.Fatalf("text/plain secret leaked upstream: %s", seenUpstream)
+		}
+		if rec.Body.String() != "email alice.chen@acme-corp.com" {
+			t.Fatalf("text/plain response mismatch: %q", rec.Body.String())
+		}
+	})
+
+	// 3. Explicit FailModeOpen preserves passthrough behavior
+	openCfg := DefaultConfig()
+	openCfg.Enabled = true
+	openCfg.FailMode = FailModeOpen
+	openCfg.MaxBodyBytes = 64
+	openHandler := New(openCfg, baseHandler)
+
+	t.Run("open-invalid-json", func(t *testing.T) {
 		raw := `{not valid json sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEF`
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		openHandler.ServeHTTP(rec, req)
 		if rec.Body.String() != raw {
 			t.Fatalf("invalid JSON not passed through verbatim: got %q", rec.Body.String())
 		}
 	})
 
-	// 3. Body exceeding MaxBodyBytes splices back losslessly
-	t.Run("exceeds-max-body", func(t *testing.T) {
+	t.Run("open-exceeds-max-body", func(t *testing.T) {
 		raw := `{"msg":"` + strings.Repeat("a", 80) + ` sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEF"}`
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		openHandler.ServeHTTP(rec, req)
 		if rec.Body.String() != raw {
 			t.Fatalf("oversized body corrupted: got len=%d want len=%d", rec.Body.Len(), len(raw))
 		}
 	})
 
-	// 4. Non-JSON Content-Type passes through untouched
-	t.Run("non-json-content-type", func(t *testing.T) {
-		raw := "email alice.chen@acme-corp.com"
-		req := httptest.NewRequest(http.MethodPost, "/v1/upload", strings.NewReader(raw))
-		req.Header.Set("Content-Type", "text/plain")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Body.String() != raw {
-			t.Fatalf("text/plain body modified: got %q", rec.Body.String())
-		}
-	})
-
-	// 5. Compressed request body passes through untouched
-	t.Run("gzip-request-body", func(t *testing.T) {
+	t.Run("open-unsupported-encoding", func(t *testing.T) {
 		raw := `{"email":"alice.chen@acme-corp.com"}`
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Content-Encoding", "gzip")
+		req.Header.Set("Content-Encoding", "br")
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		openHandler.ServeHTTP(rec, req)
 		if rec.Body.String() != raw {
-			t.Fatalf("gzip request body modified: got %q", rec.Body.String())
+			t.Fatalf("br request body modified: got %q", rec.Body.String())
 		}
 	})
+}
+
+func TestVaultNonceAndJSONEdgeCases(t *testing.T) {
+	const key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789ABCDEF"
+	v1 := NewVault()
+	v2 := NewVault()
+	t1 := v1.Put("API_KEY", key)
+	t2 := v2.Put("API_KEY", key)
+	if t1 == t2 {
+		t.Fatalf("independent vaults must use unpredictable nonces, both got %q", t1)
+	}
+	re := regexp.MustCompile(`^\{\{REDACTED_[0-9a-f]{8}_1\}\}$`)
+	if !re.MatchString(t1) || !re.MatchString(t2) {
+		t.Fatalf("unexpected placeholder format: %q / %q", t1, t2)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	masker := NewJSONMasker(cfg)
+	v := NewVault()
+
+	// Mask JSON object keys, top-level scalar string, and nested objects inside signature
+	payload := fmt.Sprintf(`{"%s":"v","signature":{"secret":"%s"}}`, "alice.chen@acme-corp.com", key)
+	masked, count, err := masker.MaskBody([]byte(payload), v)
+	if err != nil || count < 2 {
+		t.Fatalf("MaskBody failed: count=%d err=%v (masked=%s)", count, err, masked)
+	}
+	if strings.Contains(string(masked), "alice.chen@acme-corp.com") || strings.Contains(string(masked), key) {
+		t.Fatalf("secret leaked in JSON key or nested signature: %s", masked)
+	}
+
+	// String-valued signature stays untouched to preserve provider verification
+	sigPayload := fmt.Sprintf(`{"signature":"%s"}`, key)
+	sigMasked, sigCount, err := masker.MaskBody([]byte(sigPayload), NewVault())
+	if err != nil || sigCount != 0 || string(sigMasked) != sigPayload {
+		t.Fatalf("string signature should be skipped, got count=%d err=%v body=%s", sigCount, err, sigMasked)
+	}
+
+	// Top-level JSON string
+	topMasked, topCount, err := masker.MaskBody([]byte(fmt.Sprintf("%q", key)), NewVault())
+	if err != nil || topCount != 1 || strings.Contains(string(topMasked), key) {
+		t.Fatalf("top-level JSON string not masked: %s (count=%d err=%v)", topMasked, topCount, err)
+	}
+}
+
+func TestSanitizerQueryReplayAndLogBody(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.MaxBodyBytes = 128
+	s := NewSanitizer(cfg)
+
+	q := s.SanitizeQuery("key=AIzaSyDummyKey1234567890123456789012345&model=gemini-2.5-flash&token=secret123")
+	if strings.Contains(q, "AIzaSy") || strings.Contains(q, "secret123") || !strings.Contains(q, "model=gemini-2.5-flash") {
+		t.Fatalf("unexpected sanitized query: %s", q)
+	}
+
+	u := s.SanitizeURL("https://user:pass123@generativelanguage.googleapis.com/v1beta/models?key=AIzaSyDummyKey1234567890123456789012345")
+	if strings.Contains(u, "pass123") || strings.Contains(u, "AIzaSy") {
+		t.Fatalf("unexpected sanitized URL: %s", u)
+	}
+
+	oversizedLog := s.SanitizeBodyForLog("application/json", []byte(strings.Repeat("a", 200)))
+	if !strings.HasPrefix(string(oversizedLog), "[REDACTED:") {
+		t.Fatalf("expected closed-mode placeholder for oversized log body, got %q", oversizedLog)
+	}
+
+	// Replay rejection when oversized, and mask/unmask when valid
+	_, _, _, code, _ := s.RedactReplay(map[string]string{"Content-Type": "application/json"}, strings.Repeat("a", 200))
+	if code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized replay, got %d", code)
+	}
+
+	const key = "sk-proj-ReplaySecretKeyAbCdEfGhIjKlMnOpQrStUvWxYz123456"
+	maskedBody, v, masked, code, errMsg := s.RedactReplay(
+		map[string]string{"Content-Type": "application/json"},
+		fmt.Sprintf(`{"prompt":"%s"}`, key),
+	)
+	if code != 0 || !masked || strings.Contains(maskedBody, key) {
+		t.Fatalf("RedactReplay failed: masked=%v code=%d err=%s body=%s", masked, code, errMsg, maskedBody)
+	}
+	restored := s.UnmaskBytes("application/json", []byte(maskedBody), v)
+	if !strings.Contains(string(restored), key) {
+		t.Fatalf("UnmaskBytes did not restore secret: %s", restored)
+	}
 }
 
 func TestMiddlewareHighConcurrencyRace(t *testing.T) {

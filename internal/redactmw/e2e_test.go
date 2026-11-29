@@ -231,7 +231,7 @@ func TestE2E_JSONAndSSE_WithLogCapture(t *testing.T) {
 				t.Fatalf("upstream request %d leaked plaintext secret %q: %s", i, secret, seen)
 			}
 		}
-		if !strings.Contains(seen, "{{REDACTED_1}}") {
+		if !strings.Contains(seen, "{{REDACTED_") {
 			t.Fatalf("upstream request %d missing placeholder: %s", i, seen)
 		}
 	}
@@ -241,7 +241,7 @@ func TestE2E_JSONAndSSE_WithLogCapture(t *testing.T) {
 				t.Fatalf("SQLite capture %d leaked plaintext secret %q: %s", i, secret, captured)
 			}
 		}
-		if !strings.Contains(captured, "{{REDACTED_1}}") {
+		if !strings.Contains(captured, "{{REDACTED_") {
 			t.Fatalf("SQLite capture %d missing placeholder: %s", i, captured)
 		}
 	}
